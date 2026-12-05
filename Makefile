@@ -18,8 +18,9 @@ build:
 	mkdir -p build
 
 test: all
-	@echo "TODO: add automated tests to this target" >&2
-	@exit 1
+	$(CXX) $(CXXFLAGS) tests/test_protocol.cpp src/protocol.cpp -o build/test_protocol
+	timeout 10s ./build/test_protocol
+	timeout 60s python3 tests/run_tests.py
 
 clean:
 	rm -rf build $(TARGET)
