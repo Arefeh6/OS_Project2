@@ -5,6 +5,7 @@ import math
 import os
 import re
 import subprocess
+import time
 import sys
 import tempfile
 from pathlib import Path
@@ -12,6 +13,71 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "os_project2"
 SIX_DEC_RE = re.compile(r"^-?\d+\.\d{6}$")
+
+
+# ---------------------------------------------------------------------------
+# Observing the real process tree through /proc (Linux), no change to the program.
+# /proc/<pid>/task/<pid>/children lists every child that has not been reaped yet
+# (running or zombie), i.e. exactly the "un-reaped workers" bounded by C.
+# ---------------------------------------------------------------------------
+
+def proc_children(pid: int):
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children") as f:
+            return [int(x) for x in f.read().split()]
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        return []
+
+
+def proc_state(pid: int):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return None
+
+
+def is_our_process(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"os_project2" in f.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def run_observed(args, cwd: Path, timeout_sec: float = 60.0):
+    """Runs the program while sampling its process tree. Returns a dict with the
+    exit code, stderr, max simultaneous un-reaped workers, all worker pids seen,
+    whether a later worker was seen finished (zombie) while an earlier one of the
+    same batch was still running, and processes left behind after main exited."""
+    proc = subprocess.Popen([str(BIN)] + args, cwd=str(cwd),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    stages, workers = set(), set()
+    max_workers = 0
+    out_of_order = False
+    deadline = time.monotonic() + timeout_sec
+    while proc.poll() is None:
+        if time.monotonic() > deadline:
+            proc.kill()
+            proc.wait()
+            raise AssertionError(f"Timeout (possible hang/deadlock) for args {args}")
+        for st in proc_children(proc.pid):
+            stages.add(st)
+            ws = proc_children(st)
+            if not ws:
+                continue
+            workers.update(ws)
+            max_workers = max(max_workers, len(ws))
+            states = [proc_state(w) for w in sorted(ws)]  # pid order = fork order
+            for i, si in enumerate(states):
+                if si not in (None, "Z") and any(sj == "Z" for sj in states[i + 1:]):
+                    out_of_order = True
+    stderr = proc.stderr.read()
+    proc.stderr.close()
+    time.sleep(0.05)
+    leftovers = [p for p in stages | workers if is_our_process(p)]
+    return {"rc": proc.returncode, "stderr": stderr, "max_workers": max_workers,
+            "workers": workers, "out_of_order": out_of_order, "leftovers": leftovers}
 
 
 def reference_pipeline(text: str, window_size: int):
@@ -168,9 +234,22 @@ def test_group1_valid_and_invalid_inputs(tmpdir: Path):
         assert res.returncode != 0, f"[{cname}] unexpectedly succeeded"
         assert expected_line in res.stderr, f"[{cname}] stderr missing physical line {expected_line}: {res.stderr}"
 
-    # Invalid CLI arguments
+    # Valid 2-argument invocation (custom W with default C=4)
     valid_f = tmpdir / "cli_ok.txt"
-    valid_f.write_text("1 2 3 4\n", encoding="utf-8")
+    cli_ok_text = "1 2 3 4 5 6 7 8\n"
+    valid_f.write_text(cli_ok_text, encoding="utf-8")
+    out_file = tmpdir / "output.txt"
+    if out_file.exists():
+        out_file.unlink()
+    res_two_args = run_cmd([str(valid_f), "4"], cwd=tmpdir)
+    assert res_two_args.returncode == 0, f"2-arg CLI failed: {res_two_args.stderr}"
+    verify_output_matches_reference(
+        out_file.read_text(encoding="utf-8"),
+        reference_pipeline(cli_ok_text, 4),
+        4,
+    )
+
+    # Invalid CLI arguments
     for bad_args in [
         [],
         [""],
@@ -224,6 +303,16 @@ def test_group4_window_boundaries(tmpdir: Path):
     ]
     run_e2e_case("group4_boundaries", "\n".join(lines) + "\n", w, 4, tmpdir)
 
+    # K = 0 -> no worker at all: rows of 40,000 values with the default W = 44100.
+    k0 = tmpdir / "group4_k0.txt"
+    k0.write_text("\n".join(" ".join(str((i + r) % 89) for i in range(40000)) for r in range(5)) + "\n",
+                  encoding="utf-8")
+    obs = run_observed([str(k0)], tmpdir)
+    assert obs["rc"] == 0, obs["stderr"]
+    assert not obs["workers"], f"K=0 rows created {len(obs['workers'])} worker(s)"
+    out_lines = (tmpdir / "output.txt").read_text(encoding="utf-8").splitlines()
+    assert out_lines == [f"ROW {r} 0" for r in range(5)], "K=0 rows must produce only ROW <seq> 0"
+
 
 def test_group5_outlier_repair_rules(tmpdir: Path):
     # 1. Consecutive outliers (verify repaired outlier isn't reused): W=4, n=100
@@ -247,6 +336,38 @@ def test_group6_and_7_workers_large_and_ordering(tmpdir: Path):
     # Group 6: Many chunks (> C) with C=4 and small W=10 -> 20 chunks in 5 batches
     row_many = " ".join(f"{(i % 37) - 18:.3f}" for i in range(200)) + "\n"
     run_e2e_case("group6_many_chunks", row_many, 10, 4, tmpdir)
+
+    # Group 6 (process level): rows of 100,000 values, W=2000 -> 50 windows per row.
+    # Window 0 of every row consists only of outliers (+-1000), so its worker does far
+    # more repair work than the others: later workers of the same batch finish first.
+    w = 2000
+    rows = []
+    for r in range(3):
+        head = [(-1000.0 if i % 2 == 0 else 1000.0) for i in range(w)]
+        tail = [float((i * 7 + r) % 101) for i in range(100000 - w)]
+        rows.append(" ".join(f"{v:g}" for v in head + tail))
+    text = "\n".join(rows) + "\n"
+    big = tmpdir / "group6_process.txt"
+    big.write_text(text, encoding="utf-8")
+    expected = reference_pipeline(text, w)
+    total_windows = 3 * (100000 // w)
+
+    for c in (1, 2, 4):
+        out_file = tmpdir / "output.txt"
+        if out_file.exists():
+            out_file.unlink()
+        obs = run_observed([str(big), str(w), str(c)], tmpdir)
+        assert obs["rc"] == 0, f"C={c}: {obs['stderr']}"
+        # Never more than C un-reaped workers, and real concurrency (a full batch of C).
+        assert obs["max_workers"] <= c, f"C={c}: saw {obs['max_workers']} un-reaped workers"
+        assert obs["max_workers"] == c, f"C={c}: never saw {c} workers at once (no real concurrency)"
+        # At most one worker per window (the exact CHUNK count is checked below).
+        assert len(obs["workers"]) <= total_windows, f"C={c}: {len(obs['workers'])} workers > windows"
+        # Later windows finished before earlier ones, yet the output is in window order.
+        if c > 1:
+            assert obs["out_of_order"], f"C={c}: out-of-order completion was not observed"
+        verify_output_matches_reference(out_file.read_text(encoding="utf-8"), expected, w)
+        assert not obs["leftovers"], f"C={c}: processes left after exit: {obs['leftovers']}"
 
     # Group 7: 100,000-element row with W=44100 (default-sized huge worker pipes) and C=4
     row_100k = " ".join(f"{((i * 17) % 1000) / 100.0 - 5.0:.4f}" for i in range(100000)) + "\n"
@@ -280,6 +401,19 @@ def test_group8_safe_output_on_failure(tmpdir: Path):
     assert out_file.read_text(encoding="utf-8") == sentinel, "Previous output.txt was corrupted!"
     leftover_tmps = list(tmpdir.glob("output.txt.tmp.*"))
     assert not leftover_tmps, f"Temporary files were not cleaned up: {leftover_tmps}"
+
+    # Failure while workers are active: valid 100,000-value rows, then an invalid token.
+    # Exit must be non-zero, the old output kept, no temporary file, and no stage or
+    # worker process left behind (all children reaped / terminated).
+    good = " ".join(str(i % 97) for i in range(100000))
+    bad_late = tmpdir / "bad_late.txt"
+    bad_late.write_text("\n".join([good] * 4 + ["1 2 x3 4"]) + "\n", encoding="utf-8")
+    obs = run_observed([str(bad_late), "1000", "4"], tmpdir)
+    assert obs["rc"] != 0, "Expected failure on invalid token after large rows"
+    assert "line 5" in obs["stderr"], f"Physical line number missing: {obs['stderr']}"
+    assert out_file.read_text(encoding="utf-8") == sentinel, "Previous output.txt was corrupted!"
+    assert not list(tmpdir.glob("output.txt.tmp.*")), "Temporary file left after failure"
+    assert not obs["leftovers"], f"Processes left after failure: {obs['leftovers']}"
 
 
 def main():

@@ -24,8 +24,8 @@ make clean
 
 Examples:
 ```bash
-./os_project2 ../input.txt
-./os_project2 ../input.txt 10000 2
+./os_project2 input.txt
+./os_project2 input.txt 10000 2
 ```
 On complete success across all stages, results are atomically published to `output.txt` in the current working directory. Error and diagnostic messages are written strictly to `stderr`.
 
